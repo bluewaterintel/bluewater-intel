@@ -12,7 +12,9 @@ const core = readFileSync(join(root, "bw-core.js"), "utf8");
 const html = readFileSync(join(root, "index.html"), "utf8");
 
 assert.match(ocean, /goes19SSThourly/);
-assert.match(ocean, /back \* 3600/);
+assert.match(ocean, /GOES_SST_THREDDS/);
+assert.match(ocean, /fetchGoesSstPassThredds/);
+assert.match(ocean, /hoursBack \* 3600/);
 assert.match(ocean, /mode === "sstpass"/);
 assert.match(ocean, /No granules are stored/);
 assert.doesNotMatch(ocean, /storage\.from|sat-passes/);

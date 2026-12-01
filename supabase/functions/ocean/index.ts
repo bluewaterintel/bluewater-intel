@@ -1382,9 +1382,13 @@ const sstGridCache = new Map<string, { body: unknown; atMs: number }>();
 // "6 hours before the newest file" is (last-21600), not (last-6). The grid
 // covers 60S–60N and 134W–16W: California through the Atlantic, not Hawaii.
 // Each request is one hour of the viewport. Nothing is written to storage.
-const GOES_SST_ERDDAP = "https://cwcgom.aoml.noaa.gov/erddap/griddap";
-const GOES_SST_DATASET = "goes19SSThourly";
+const GOES_SST_ERDDAP = Deno.env.get("GOES_SST_ERDDAP") ?? "https://cwcgom.aoml.noaa.gov/erddap/griddap";
+const GOES_SST_DATASET = Deno.env.get("GOES_SST_DATASET") ?? "goes19SSThourly";
+const GOES_SST_THREDDS = Deno.env.get("GOES_SST_THREDDS")
+  ?? "https://cwcgom.aoml.noaa.gov/thredds/dodsC/GOES19SSTHOURLY/SST.nc";
 const GOES_SST_NATIVE = 0.02;
+const GOES_LAT_ORIGIN = -59.99;
+const GOES_LNG_ORIGIN = -133.99;
 const GOES_LAT_MIN = -59.99, GOES_LAT_MAX = 59.99;
 const GOES_LNG_MIN = -133.99, GOES_LNG_MAX = -16.01;
 const SST_PASS_MAX_HOURS = 48;
@@ -1695,36 +1699,119 @@ async function resolveObservedSstGrid(
   return { stepDeg: mur.stepDeg, rows: [] as number[][], source: SST_DATASET };
 }
 
-// One GOES-19 hour for the map viewport. Clouds stay null (not gap-filled).
-// hoursBack 0 is the newest file on the server, which is typically a few
-// hours behind the clock. Older hours use the axis units (seconds).
-async function fetchGoesSstPass(
-  latMin: number, latMax: number, lngMin: number, lngMax: number,
-  hoursBack = 0, targetDeg = 0.05,
-) {
-  const back = Math.max(0, Math.min(SST_PASS_MAX_HOURS, Math.round(hoursBack)));
-  const a0raw = Math.min(latMin, latMax), a1raw = Math.max(latMin, latMax);
-  const o0raw = Math.min(lngMin, lngMax), o1raw = Math.max(lngMin, lngMax);
-  const a0 = Math.max(GOES_LAT_MIN, a0raw), a1 = Math.min(GOES_LAT_MAX, a1raw);
-  const o0 = Math.max(GOES_LNG_MIN, o0raw), o1 = Math.min(GOES_LNG_MAX, o1raw);
-  const stepWant = Math.max(GOES_SST_NATIVE, Math.min(0.10, targetDeg));
-  let stride = Math.max(1, Math.round(stepWant / GOES_SST_NATIVE));
-  if (!(a1 - a0 >= GOES_SST_NATIVE && o1 - o0 >= GOES_SST_NATIVE)) {
+function goesThreddsTimeIndex(hoursBack: number): number {
+  // AOML's rolling GOES19 THREDDS file often exposes only the newest hour (index 0)
+  // when ERDDAP is offline. Older hours need ERDDAP's (last-N*3600) axis.
+  return hoursBack <= 0 ? 0 : -1;
+}
+
+function parseGoesOpendapAscii(text: string): {
+  lats: number[]; lngs: number[]; grid: (number | null)[][]; timeMs: number | null;
+} {
+  const lats: number[] = [];
+  const lngs: number[] = [];
+  let grid: (number | null)[][] = [];
+  let timeMs: number | null = null;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (line.startsWith("sst.lat")) {
+      const vals = lines[i + 1]?.split(",").map((s) => parseFloat(s.trim()))
+        .filter((n) => isFinite(n)) ?? [];
+      lats.push(...vals);
+    } else if (line.startsWith("sst.lon")) {
+      const vals = lines[i + 1]?.split(",").map((s) => parseFloat(s.trim()))
+        .filter((n) => isFinite(n)) ?? [];
+      lngs.push(...vals);
+    } else if (line.startsWith("sst.time")) {
+      const tRaw = lines[i + 1]?.trim() ?? "";
+      const t = parseFloat(tRaw);
+      if (isFinite(t) && t > 1e9) timeMs = Math.round(t * 1000);
+    } else if (/^\[\d+\]\[\d+\],/.test(line)) {
+      const rest = line.replace(/^\[\d+\]\[\d+\],/, "");
+      const cells = rest.split(",").map((s) => {
+        const t = s.trim();
+        if (!t || t === "NaN" || t === "nan") return null;
+        const n = parseFloat(t);
+        return isFinite(n) ? n : null;
+      });
+      grid.push(cells);
+    }
+  }
+  return { lats, lngs, grid, timeMs };
+}
+
+async function fetchGoesSstPassThredds(
+  a0: number, a1: number, o0: number, o1: number, stride: number, stepDeg: number,
+  hoursBack: number,
+): Promise<GoesPassOut | null> {
+  const timeIdx = goesThreddsTimeIndex(hoursBack);
+  if (timeIdx < 0) return null;
+  const iLat0 = Math.max(0, Math.floor((a0 - GOES_LAT_ORIGIN) / GOES_SST_NATIVE));
+  const iLat1 = Math.min(5999, Math.ceil((a1 - GOES_LAT_ORIGIN) / GOES_SST_NATIVE));
+  const iLon0 = Math.max(0, Math.floor((o0 - GOES_LNG_ORIGIN) / GOES_SST_NATIVE));
+  const iLon1 = Math.min(5899, Math.ceil((o1 - GOES_LNG_ORIGIN) / GOES_SST_NATIVE));
+  const url = `${GOES_SST_THREDDS}.ascii?sst[${timeIdx}][${iLat0}:${stride}:${iLat1}][${iLon0}:${stride}:${iLon1}]`;
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(45000), headers: ERDDAP_HEADERS });
+    if (!r.ok) return null;
+    const text = await r.text();
+    if (!text.includes("sst.sst")) return null;
+    const parsed = parseGoesOpendapAscii(text);
+    if (!parsed.lats.length || !parsed.lngs.length) return null;
+    let observedAtMs = parsed.timeMs;
+    if (observedAtMs == null || observedAtMs < 1e12) {
+      observedAtMs = Date.now() - hoursBack * 3600000;
+    }
+    const rows: number[][] = [];
+    let cells = 0;
+    for (let ri = 0; ri < parsed.grid.length; ri++) {
+      const row = parsed.grid[ri];
+      for (let ci = 0; ci < row.length; ci++) {
+        cells++;
+        const c = row[ci];
+        if (c == null) continue;
+        if (c < -3 || c > 45) continue;
+        const la = parsed.lats[ri], ln = parsed.lngs[ci];
+        if (la == null || ln == null) continue;
+        const f = Math.round((c * 9 / 5 + 32) * 10) / 10;
+        rows.push([
+          Math.round(la * 1000) / 1000,
+          Math.round(ln * 1000) / 1000,
+          f,
+          observedAtMs,
+        ]);
+      }
+    }
     return {
-      stepDeg: stride * GOES_SST_NATIVE, rows: [] as number[][],
-      observedAtMs: null, source: GOES_SST_DATASET, hoursBack: back,
-      cloud: false, outside: true, cells: 0, valid: 0,
-      bounds: { s: a0raw, n: a1raw, w: o0raw, e: o1raw },
+      stepDeg, rows, observedAtMs, source: GOES_SST_DATASET, hoursBack,
+      cloud: rows.length === 0, outside: false, cells, valid: rows.length,
+      bounds: { s: a0, n: a1, w: o0, e: o1 },
     };
+  } catch {
+    return null;
   }
-  for (let i = 0; i < 12; i++) {
-    const nLat = Math.ceil((a1 - a0) / (stride * GOES_SST_NATIVE)) + 1;
-    const nLng = Math.ceil((o1 - o0) / (stride * GOES_SST_NATIVE)) + 1;
-    if (nLat * nLng <= 8000 || stride >= 10) break;
-    stride++;
-  }
-  const stepDeg = stride * GOES_SST_NATIVE;
-  const timeIdx = back <= 0 ? "%5B(last)%5D" : `%5B(last-${back * 3600})%5D`;
+}
+
+type GoesPassOut = {
+  stepDeg: number;
+  rows: number[][];
+  observedAtMs: number | null;
+  source: string;
+  hoursBack: number;
+  cloud: boolean;
+  outside: boolean;
+  cells: number;
+  valid: number;
+  bounds: { s: number; n: number; w: number; e: number };
+};
+
+// ERDDAP griddap JSON — preferred when AOML has the catalog registered (multi-hour).
+async function fetchGoesSstPassErddap(
+  a0: number, a1: number, o0: number, o1: number, stride: number, stepDeg: number,
+  hoursBack: number,
+): Promise<GoesPassOut | null> {
+  const timeIdx = hoursBack <= 0 ? "%5B(last)%5D" : `%5B(last-${hoursBack * 3600})%5D`;
   const url = `${GOES_SST_ERDDAP}/${GOES_SST_DATASET}.json?sst${timeIdx}`
     + `%5B(${a0.toFixed(2)}):${stride}:(${a1.toFixed(2)})%5D`
     + `%5B(${o0.toFixed(2)}):${stride}:(${o1.toFixed(2)})%5D`;
@@ -1758,13 +1845,56 @@ async function fetchGoesSstPass(
       ]);
     }
     return {
-      stepDeg, rows, observedAtMs, source: GOES_SST_DATASET, hoursBack: back,
+      stepDeg, rows, observedAtMs, source: GOES_SST_DATASET, hoursBack,
       cloud: rows.length === 0, outside: false, cells: rawRows.length, valid: rows.length,
       bounds: { s: a0, n: a1, w: o0, e: o1 },
     };
   } catch {
     return null;
   }
+}
+
+// One GOES-19 hour for the map viewport. Clouds stay null (not gap-filled).
+// hoursBack 0 is the newest file on the server, which is typically a few
+// hours behind the clock. Older hours use the axis units (seconds).
+async function fetchGoesSstPass(
+  latMin: number, latMax: number, lngMin: number, lngMax: number,
+  hoursBack = 0, targetDeg = 0.05,
+): Promise<GoesPassOut | null> {
+  const back = Math.max(0, Math.min(SST_PASS_MAX_HOURS, Math.round(hoursBack)));
+  const a0raw = Math.min(latMin, latMax), a1raw = Math.max(latMin, latMax);
+  const o0raw = Math.min(lngMin, lngMax), o1raw = Math.max(lngMin, lngMax);
+  const a0 = Math.max(GOES_LAT_MIN, a0raw), a1 = Math.min(GOES_LAT_MAX, a1raw);
+  const o0 = Math.max(GOES_LNG_MIN, o0raw), o1 = Math.min(GOES_LNG_MAX, o1raw);
+  const stepWant = Math.max(GOES_SST_NATIVE, Math.min(0.10, targetDeg));
+  let stride = Math.max(1, Math.round(stepWant / GOES_SST_NATIVE));
+  if (!(a1 - a0 >= GOES_SST_NATIVE && o1 - o0 >= GOES_SST_NATIVE)) {
+    return {
+      stepDeg: stride * GOES_SST_NATIVE, rows: [] as number[][],
+      observedAtMs: null, source: GOES_SST_DATASET, hoursBack: back,
+      cloud: false, outside: true, cells: 0, valid: 0,
+      bounds: { s: a0raw, n: a1raw, w: o0raw, e: o1raw },
+    };
+  }
+  for (let i = 0; i < 12; i++) {
+    const nLat = Math.ceil((a1 - a0) / (stride * GOES_SST_NATIVE)) + 1;
+    const nLng = Math.ceil((o1 - o0) / (stride * GOES_SST_NATIVE)) + 1;
+    if (nLat * nLng <= 8000 || stride >= 10) break;
+    stride++;
+  }
+  const stepDeg = stride * GOES_SST_NATIVE;
+  const erddap = await fetchGoesSstPassErddap(a0, a1, o0, o1, stride, stepDeg, back);
+  if (erddap && (erddap.valid > 0 || erddap.outside)) return erddap;
+  if (back > 0 && !erddap) {
+    return {
+      stepDeg, rows: [], observedAtMs: null, source: GOES_SST_DATASET, hoursBack: back,
+      cloud: true, outside: false, cells: 0, valid: 0,
+      bounds: { s: a0, n: a1, w: o0, e: o1 },
+    };
+  }
+  const thredds = await fetchGoesSstPassThredds(a0, a1, o0, o1, stride, stepDeg, back);
+  if (thredds) return thredds;
+  return erddap;
 }
 
 // Bathymetry grid for a box → { stepDeg, rows:[[lat,lng,depthM],…] }.
